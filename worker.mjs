@@ -1,4 +1,4 @@
-﻿export default {
+export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const { pathname, method } = url;
@@ -7,16 +7,9 @@
       return new Response(null, { headers: corsHeaders() });
     }
 
-    if (pathname === '/api/auth') {
-      return handleOAuthInit(request, env);
-    }
-
-    if (pathname === '/api/auth/callback') {
-      return handleOAuthCallback(request, env);
-    }
-
-    if (pathname === '/api/login') {
-      return handleLogin(request, env);
+    // 後台登入暫停：舊程式會把 GitHub 金鑰交給訪客。改用正式的 GitHub 登入前，一律不發出任何金鑰。
+    if (pathname === '/api/auth' || pathname === '/api/auth/callback' || pathname === '/api/login') {
+      return json({ ok: false, error: '後台登入因安全維護暫停使用' }, 503, { 'Cache-Control': 'no-store' });
     }
 
     if (pathname === '/api/content') {
@@ -26,66 +19,6 @@
     return env.ASSETS.fetch(request);
   },
 };
-
-// Decap CMS 呼叫 /api/auth 時，直接回傳 PAT，不需要使用者手動登入 GitHub
-function handleOAuthInit(request, env) {
-  const token = (env.GITHUB_PAT || '').trimStart();
-  const html = `<!DOCTYPE html><html><body><script>
-    window.opener.postMessage(
-      'authorization:github:success:{"token":"${token}","provider":"github"}',
-      '*'
-    );
-    window.close();
-  <\/script></body></html>`;
-  return new Response(html, { headers: { 'Content-Type': 'text/html' } });
-}
-
-function handleOAuthCallback(request, env) {
-  const token = (env.GITHUB_PAT || '').trimStart();
-  const html = `<!DOCTYPE html><html><body><script>
-    window.opener.postMessage(
-      'authorization:github:success:{"token":"${token}","provider":"github"}',
-      '*'
-    );
-    window.close();
-  <\/script></body></html>`;
-  return new Response(html, { headers: { 'Content-Type': 'text/html' } });
-}
-
-async function handleLogin(request, env) {
-  const cors = corsHeaders();
-  if (request.method !== 'POST') return json({ error: 'Method Not Allowed' }, 405, cors);
-
-  let username, password;
-  try {
-    ({ username, password } = await request.json());
-  } catch {
-    return json({ error: '請求格式錯誤' }, 400, cors);
-  }
-
-  // ADMIN_USERS 是 JSON 陣列：[{"username":"...","password":"..."},...]
-  let users = [];
-  try {
-    users = JSON.parse((env.ADMIN_USERS || '[]').trimStart());
-  } catch {
-    return json({ error: '伺服器帳號設定格式錯誤' }, 500, cors);
-  }
-
-  if (users.length === 0) {
-    return json({ error: '伺服器尚未設定管理員帳號' }, 500, cors);
-  }
-
-  const matched = users.find(u => u.username === username && u.password === password);
-  if (matched) {
-    return json({
-      ok: true,
-      token: (env.ADMIN_PASSWORD || '').trimStart(),
-      githubToken: (env.GITHUB_PAT || '').trimStart(),
-    }, 200, cors);
-  }
-
-  return json({ ok: false, error: '帳號或密碼錯誤' }, 401, cors);
-}
 
 async function handleContentApi(request, env) {
   const cors = corsHeaders();
