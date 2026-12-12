@@ -1,76 +1,94 @@
+// 後台登入：每個人用自己的 GitHub 帳號授權（OAuth），網站不保管任何共用金鑰。
+// 需要在 Cloudflare 設定兩個 Secret：GITHUB_CLIENT_ID、GITHUB_CLIENT_SECRET
+
+const SITE = 'https://dr-wu.cc';
+const ALLOWED_ORIGINS = [SITE, 'https://www.dr-wu.cc'];
+const CALLBACK = `${SITE}/api/auth/callback`;
+
 export default {
-  async fetch(request, env, ctx) {
+  async fetch(request, env) {
     const url = new URL(request.url);
-    const { pathname, method } = url;
 
-    if (method === 'OPTIONS') {
-      return new Response(null, { headers: corsHeaders() });
-    }
-
-    // 後台登入暫停：舊程式會把 GitHub 金鑰交給訪客。改用正式的 GitHub 登入前，一律不發出任何金鑰。
-    if (pathname === '/api/auth' || pathname === '/api/auth/callback' || pathname === '/api/login') {
-      return json({ ok: false, error: '後台登入因安全維護暫停使用' }, 503, { 'Cache-Control': 'no-store' });
-    }
-
-    if (pathname === '/api/content') {
-      return handleContentApi(request, env);
-    }
+    if (url.pathname === '/api/auth') return startLogin(env);
+    if (url.pathname === '/api/auth/callback') return finishLogin(request, url, env);
+    if (url.pathname.startsWith('/api/')) return text('Not Found', 404);
 
     return env.ASSETS.fetch(request);
   },
 };
 
-async function handleContentApi(request, env) {
-  const cors = corsHeaders();
-
-  if (request.method === 'GET') {
-    if (!checkAuth(request, env)) {
-      return json({ error: 'Unauthorized' }, 401, cors);
-    }
-    try {
-      const data = await env.CONTENT.get('site_content');
-      return new Response(data ?? 'null', {
-        headers: { 'Content-Type': 'application/json', ...cors },
-      });
-    } catch (e) {
-      return json({ error: 'KV read failed' }, 500, cors);
-    }
+function startLogin(env) {
+  if (!env.GITHUB_CLIENT_ID || !env.GITHUB_CLIENT_SECRET) {
+    return text('後台登入尚未設定完成', 503);
   }
+  const state = crypto.randomUUID();
+  const target = new URL('https://github.com/login/oauth/authorize');
+  target.search = new URLSearchParams({
+    client_id: env.GITHUB_CLIENT_ID.trim(),
+    redirect_uri: CALLBACK,
+    scope: 'public_repo',
+    state,
+  }).toString();
 
-  if (request.method === 'PUT') {
-    if (!checkAuth(request, env)) {
-      return json({ error: 'Unauthorized' }, 401, cors);
-    }
-    try {
-      const body = await request.text();
-      JSON.parse(body);
-      await env.CONTENT.put('site_content', body);
-      return json({ ok: true, saved: new Date().toISOString() }, 200, cors);
-    } catch (e) {
-      return json({ error: e instanceof SyntaxError ? 'Invalid JSON' : 'KV write failed' }, 500, cors);
-    }
-  }
-
-  return json({ error: 'Method Not Allowed' }, 405, cors);
-}
-
-function checkAuth(request, env) {
-  const adminPassword = (env.ADMIN_PASSWORD || '').trimStart();
-  if (!adminPassword) return false;
-  return (request.headers.get('Authorization') ?? '') === 'Bearer ' + adminPassword;
-}
-
-function json(data, status = 200, extra = {}) {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: { 'Content-Type': 'application/json', ...extra },
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: target.toString(),
+      'Set-Cookie': stateCookie(state, 600),
+      'Cache-Control': 'no-store',
+    },
   });
 }
 
-function corsHeaders() {
-  return {
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, PUT, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-  };
+async function finishLogin(request, url, env) {
+  const code = url.searchParams.get('code');
+  const state = url.searchParams.get('state');
+  const saved = (request.headers.get('Cookie') || '').match(/(?:^|;\s*)oauth_state=([^;]+)/)?.[1];
+
+  if (!code || !state || !saved || state !== saved) {
+    return text('登入已逾時，請關閉視窗後重新登入', 400);
+  }
+
+  const res = await fetch('https://github.com/login/oauth/access_token', {
+    method: 'POST',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      client_id: env.GITHUB_CLIENT_ID.trim(),
+      client_secret: env.GITHUB_CLIENT_SECRET.trim(),
+      code,
+      redirect_uri: CALLBACK,
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!data.access_token) return text('GitHub 登入失敗，請重試', 401);
+
+  // Decap CMS 的交握：只把使用者自己的授權交給本站的後台視窗
+  const message = 'authorization:github:success:' + JSON.stringify({ token: data.access_token, provider: 'github' });
+  const html = `<!DOCTYPE html><meta charset="utf-8"><body>登入中…<script>
+    const allowed = ${JSON.stringify(ALLOWED_ORIGINS)};
+    window.addEventListener('message', (e) => {
+      if (e.source !== window.opener || !allowed.includes(e.origin)) return;
+      window.opener.postMessage(${JSON.stringify(message).replace(/</g, '\\u003c')}, e.origin);
+    });
+    allowed.forEach((o) => window.opener.postMessage('authorizing:github', o));
+  <\/script>`;
+
+  return new Response(html, {
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Set-Cookie': stateCookie('', 0),
+      'Cache-Control': 'no-store',
+    },
+  });
+}
+
+function stateCookie(value, maxAge) {
+  return `oauth_state=${value}; Path=/api/auth; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`;
+}
+
+function text(message, status) {
+  return new Response(message, {
+    status,
+    headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' },
+  });
 }
